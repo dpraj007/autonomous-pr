@@ -463,17 +463,29 @@ def _apply_demo_fallback(work: Path, allowed_files: list[str]) -> None:
     that lets the loop be exercised without a real LLM-driven fixer. It tries
     the triage-supplied ``allowed_files`` first, then falls back to rglob so
     a hallucinated path can't break the demo.
+
+    Triage output is untrusted (it can come from an LLM), so every candidate
+    path is constrained to the resolved worktree. Absolute paths, ``..``
+    traversal, and symlinks that escape the worktree are silently dropped.
     """
+    work_root = work.resolve()
     candidates: list[Path] = [work / p for p in allowed_files]
     candidates.extend(work.rglob("calculator.py"))
     seen: set[Path] = set()
     for path in candidates:
-        path = path.resolve()
-        if path in seen or not path.is_file():
-            seen.add(path)
+        try:
+            resolved = path.resolve()
+        except OSError:
             continue
-        seen.add(path)
-        text = path.read_text()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not _is_within(resolved, work_root):
+            LOG.warning("dropping out-of-tree candidate: %s", resolved)
+            continue
+        if not resolved.is_file():
+            continue
+        text = resolved.read_text()
         if "def multiply(" not in text:
             continue
         new_text = text.replace(
@@ -481,8 +493,17 @@ def _apply_demo_fallback(work: Path, allowed_files: list[str]) -> None:
             "    return a * b",
         )
         if new_text != text:
-            path.write_text(new_text)
+            resolved.write_text(new_text)
             return
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """True if ``path`` equals ``root`` or is strictly inside it."""
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 # ── shared sandbox output reader ─────────────────────────────────────────────
