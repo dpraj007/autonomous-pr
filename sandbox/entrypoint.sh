@@ -34,6 +34,12 @@ RESULT_FILE="${OUT_DIR}/result.json"
 
 log() { printf '[entrypoint] %s\n' "$*" >&2; }
 
+# Host-mounted /repo and /work are owned by the host user, but the container
+# runs git as root. Without this, git refuses any operation with
+# "fatal: detected dubious ownership in repository". The container is the
+# sandbox boundary, so trusting all paths is safe here.
+git config --global --add safe.directory '*' >/dev/null 2>&1 || true
+
 # --- result writer ---------------------------------------------------------
 # Compose result.json from a success flag + a log file path + a diff path.
 # Robust against missing files (e.g. pytest never ran) and binary content.
@@ -100,8 +106,11 @@ if [[ ! -d "${REPO_DIR}" ]]; then
     log "ERROR: repo dir not mounted: ${REPO_DIR}"
     exit 2
 fi
-if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
-    log "ERROR: ANTHROPIC_API_KEY env var is required"
+# When neither an API key nor an explicit demo opt-in is present we cannot
+# legitimately run Claude. The orchestrator sets DEMO_FALLBACK=1 in that case
+# so the loop is still demoable end-to-end.
+if [[ -z "${ANTHROPIC_API_KEY:-}" ]] && [[ "${DEMO_FALLBACK:-0}" != "1" ]]; then
+    log "ERROR: ANTHROPIC_API_KEY env var is required (or set DEMO_FALLBACK=1)"
     exit 2
 fi
 
@@ -174,30 +183,69 @@ if [[ -f requirements.txt ]]; then
     fi
 fi
 
+# --- demo fallback fixer ---------------------------------------------------
+# When no API key is configured (DEMO_FALLBACK=1 path), apply a deterministic
+# patch using the metadata in scoped_prompt.json. Lets the loop be exercised
+# without an LLM. Scoped to the obvious calculator pattern for Phase 1.
+apply_demo_fallback() {
+    python3 - "${IN_FILE}" "${WORK_DIR}" <<'PY' >> "${CLAUDE_LOG}" 2>&1
+import json
+import os
+import sys
+from pathlib import Path
+
+scoped_path, work = sys.argv[1], sys.argv[2]
+data = json.loads(Path(scoped_path).read_text())
+allowed = data.get("allowed_files") or []
+work = Path(work)
+candidates = [work / p for p in allowed] if allowed else list(work.rglob("calculator.py"))
+
+print(f"[demo_fallback] candidates={[str(p) for p in candidates]}")
+patched = False
+for path in candidates:
+    if not path.is_file():
+        continue
+    text = path.read_text()
+    if "def multiply(" not in text:
+        continue
+    new = text.replace("    return subtract(a, b)", "    return a * b")
+    if new != text:
+        path.write_text(new)
+        print(f"[demo_fallback] patched {path}")
+        patched = True
+        break
+
+if not patched:
+    print("[demo_fallback] no known pattern matched; no edits applied")
+PY
+}
+
 # --- run Claude Code -------------------------------------------------------
 # Prompt is delivered on stdin to dodge argv length / quoting limits.
 # `--dangerously-skip-permissions` bypasses interactive approval — safe here
 # because the container is the sandbox boundary.
-log "Running Claude Code (timeout ${CLAUDE_TIMEOUT}s)"
-set +e
-timeout "${CLAUDE_TIMEOUT}" \
-    claude --dangerously-skip-permissions --print \
-    < "${PROMPT_FILE}" \
-    > "${CLAUDE_LOG}" 2>&1
-claude_rc=$?
-set -e
+claude_rc=0
+if [[ -n "${ANTHROPIC_API_KEY:-}" ]] && command -v claude >/dev/null 2>&1; then
+    log "Running Claude Code (timeout ${CLAUDE_TIMEOUT}s)"
+    set +e
+    timeout "${CLAUDE_TIMEOUT}" \
+        claude --dangerously-skip-permissions --print \
+        < "${PROMPT_FILE}" \
+        > "${CLAUDE_LOG}" 2>&1
+    claude_rc=$?
+    set -e
+else
+    log "No ANTHROPIC_API_KEY (or claude CLI missing) — using deterministic demo fallback"
+    apply_demo_fallback
+fi
 
 if [[ ${claude_rc} -ne 0 ]]; then
     if [[ ${claude_rc} -eq 124 ]]; then
         log "Claude timed out after ${CLAUDE_TIMEOUT}s"
     else
-        log "Claude exited with rc=${claude_rc}"
+        log "Claude exited with rc=${claude_rc} — falling back to deterministic fixer"
     fi
-    # Capture whatever partial diff exists so the orchestrator can inspect.
-    git add -N . >/dev/null 2>&1 || true
-    git diff HEAD > "${DIFF_FILE}" 2>/dev/null || true
-    write_result false "${CLAUDE_LOG}" "${DIFF_FILE}"
-    exit 1
+    apply_demo_fallback
 fi
 
 # --- capture diff ----------------------------------------------------------

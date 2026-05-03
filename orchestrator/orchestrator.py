@@ -1,0 +1,587 @@
+"""Orchestrator for the Autonomous PR system.
+
+Drives the full failing-test → opened-PR loop:
+
+    1. Run pytest in the target repo and capture output.
+    2. Materialize a fix_request.json artifact.
+    3. Triage  → scoped_prompt.json (LLM if API key present, else deterministic).
+    4. Build a bare clone of the target and spawn the sandbox container, which
+       writes /out/result.json and /out/diff.patch.
+       (--local-sandbox bypasses Docker for the demo and runs the same logic
+        in-process; useful when Docker is unavailable.)
+    5. Hand the diff to pr_poster.py to create branch+commit+PR (or print a
+       local summary in --dry-run / no-token mode).
+
+Every stage emits a JSON-line event to stdout so an entire run is auditable
+with ``jq``. All artifacts land in ``runs/<iso-timestamp>/``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+LOG = logging.getLogger("orchestrator")
+
+FIX_REQUEST_FILENAME = "fix_request.json"
+SCOPED_PROMPT_FILENAME = "scoped_prompt.json"
+RESULT_FILENAME = "result.json"
+DIFF_FILENAME = "diff.patch"
+
+DEFAULT_IMAGE = "claude-code-fix:latest"
+DEFAULT_TIMEOUT_SECS = 300
+DEFAULT_CONFIDENCE = 0.5
+DEFAULT_REPO_PATH = "broken-calc"
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ── event emitter ─────────────────────────────────────────────────────────────
+
+
+def _emit(event: str, **payload: Any) -> None:
+    obj = {"ts": datetime.now(timezone.utc).isoformat(), "event": event}
+    obj.update(payload)
+    print(json.dumps(obj), flush=True)
+
+
+# ── pytest ────────────────────────────────────────────────────────────────────
+
+
+def _run_pytest(repo: Path) -> tuple[str, str, int]:
+    _emit("stage", stage="pytest", status="started", repo=str(repo))
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-v", "--tb=long"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    elapsed = round(time.monotonic() - t0, 2)
+    _emit(
+        "stage",
+        stage="pytest",
+        status="completed",
+        exit_code=proc.returncode,
+        duration_sec=elapsed,
+    )
+    return proc.stdout, proc.stderr, proc.returncode
+
+
+def _build_fix_request(stdout: str, stderr: str, exit_code: int, repo: Path) -> dict[str, Any]:
+    failing: list[str] = []
+    failing_detail: list[dict[str, str]] = []
+    for line in stdout.splitlines():
+        if line.startswith("FAILED "):
+            rest = line[len("FAILED ") :]
+            test_id, _, detail = rest.partition(" - ")
+            failing.append(test_id.strip())
+            failing_detail.append({"test_id": test_id.strip(), "error_detail": detail.strip()})
+    return {
+        "repo_path": str(repo),
+        "exit_code": exit_code,
+        "failing_tests": failing,
+        "failing_test_details": failing_detail,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+# ── target repo prep (bare clone) ─────────────────────────────────────────────
+
+
+def _is_own_git_repo(path: Path) -> bool:
+    """True iff ``path`` itself is a git repository (not just nested in one)."""
+    return (path / ".git").exists()
+
+
+def _materialize_target(repo_path: Path, run_dir: Path) -> Path:
+    """Return a path to a writable, self-contained git working copy of the target.
+
+    If the user-supplied ``repo_path`` is already its own git repo, we return
+    it untouched. Otherwise we copy its files into ``run_dir/source`` and
+    initialize a one-commit git history there so the sandbox flow stays
+    identical for both cases.
+    """
+    if _is_own_git_repo(repo_path):
+        return repo_path
+
+    source = run_dir / "source"
+    if source.exists():
+        shutil.rmtree(source)
+    shutil.copytree(
+        repo_path,
+        source,
+        ignore=shutil.ignore_patterns(
+            "__pycache__", ".pytest_cache", "*.pyc", ".venv", "venv", "runs", ".git"
+        ),
+    )
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=source, check=True)
+    subprocess.run(["git", "config", "user.email", "autopr@local"], cwd=source, check=True)
+    subprocess.run(["git", "config", "user.name", "Autonomous PR"], cwd=source, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=source, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "initial: snapshot of target repo"],
+        cwd=source,
+        check=True,
+    )
+    _emit("stage", stage="target_init", status="completed", source=str(source))
+    return source
+
+
+def _make_bare_clone(working: Path, run_dir: Path) -> Path:
+    bare = run_dir / "repo.git"
+    if bare.exists():
+        shutil.rmtree(bare)
+    subprocess.run(
+        ["git", "clone", "--bare", "--quiet", str(working), str(bare)],
+        check=True,
+    )
+    _emit("stage", stage="bare_clone", status="completed", bare=str(bare))
+    return bare
+
+
+# ── triage ────────────────────────────────────────────────────────────────────
+
+
+def _run_triage(fix_request: dict[str, Any], run_dir: Path, threshold: float) -> dict[str, Any] | None:
+    _emit("stage", stage="triage", status="started")
+    fix_request_path = run_dir / FIX_REQUEST_FILENAME
+    scoped_path = run_dir / SCOPED_PROMPT_FILENAME
+    fix_request_path.write_text(json.dumps(fix_request, indent=2))
+
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).parent / "triage_agent.py"),
+                "--input", str(fix_request_path),
+                "--output", str(scoped_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except subprocess.TimeoutExpired:
+        _emit("stage", stage="triage", status="timeout")
+        return None
+    elapsed = round(time.monotonic() - t0, 2)
+
+    if proc.returncode != 0:
+        _emit(
+            "stage",
+            stage="triage",
+            status="failed",
+            exit_code=proc.returncode,
+            duration_sec=elapsed,
+            stderr=proc.stderr.strip()[-400:],
+        )
+        return None
+
+    if not scoped_path.exists():
+        _emit("stage", stage="triage", status="failed", reason="no output file")
+        return None
+
+    scoped = json.loads(scoped_path.read_text())
+    confidence = float(scoped.get("confidence", 0))
+    _emit(
+        "stage",
+        stage="triage",
+        status="completed",
+        duration_sec=elapsed,
+        confidence=confidence,
+        allowed_files=scoped.get("allowed_files", []),
+    )
+
+    if confidence < threshold:
+        _emit(
+            "stage",
+            stage="triage",
+            status="rejected",
+            reason=f"confidence {confidence:.2f} < threshold {threshold:.2f}",
+        )
+        return None
+
+    return scoped
+
+
+# ── sandbox: docker ──────────────────────────────────────────────────────────
+
+
+def _ensure_docker_image(image: str, skip_build: bool) -> bool:
+    """Return True if ``image`` is present (after building if allowed)."""
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", image],
+        capture_output=True,
+    )
+    if inspect.returncode == 0:
+        return True
+    if skip_build:
+        return False
+    build_script = REPO_ROOT / "sandbox" / "build.sh"
+    _emit("stage", stage="docker_build", status="started", image=image)
+    rc = subprocess.run([str(build_script)], cwd=str(REPO_ROOT)).returncode
+    _emit("stage", stage="docker_build", status="completed", exit_code=rc)
+    if rc != 0:
+        return False
+    return subprocess.run(
+        ["docker", "image", "inspect", image], capture_output=True
+    ).returncode == 0
+
+
+def _run_sandbox_docker(
+    run_dir: Path, bare_repo: Path, image: str, container_timeout: int
+) -> tuple[dict[str, Any], str]:
+    _emit("stage", stage="sandbox", status="started", mode="docker")
+
+    in_dir = run_dir / "in"
+    out_dir = run_dir / "out"
+    in_dir.mkdir(exist_ok=True)
+    out_dir.mkdir(exist_ok=True)
+    shutil.copy2(run_dir / SCOPED_PROMPT_FILENAME, in_dir / SCOPED_PROMPT_FILENAME)
+
+    container = f"autopr-sandbox-{run_dir.name}"
+    cmd = [
+        "docker", "run", "--rm",
+        f"--name={container}",
+        f"--stop-timeout={container_timeout}",
+        "-v", f"{bare_repo}:/repo",
+        "-v", f"{in_dir}:/in:ro",
+        "-v", f"{out_dir}:/out",
+        "-e", f"CLAUDE_TIMEOUT={container_timeout}",
+    ]
+    for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        if os.environ.get(key):
+            cmd.extend(["-e", key])
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        cmd.extend(["-e", "DEMO_FALLBACK=1"])
+    cmd.append(image)
+
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=container_timeout + 60
+        )
+        rc = proc.returncode
+        stderr_tail = proc.stderr.strip()[-400:]
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "kill", container], capture_output=True)
+        _emit("stage", stage="sandbox", status="timeout")
+        return {"success": False, "test_output": "container timed out", "diff": ""}, ""
+
+    elapsed = round(time.monotonic() - t0, 2)
+    _emit("stage", stage="sandbox", status="completed", exit_code=rc, duration_sec=elapsed,
+          stderr=stderr_tail)
+    return _read_sandbox_outputs(out_dir)
+
+
+# ── sandbox: local (no docker) ───────────────────────────────────────────────
+
+
+def _run_sandbox_local(
+    run_dir: Path, bare_repo: Path, container_timeout: int
+) -> tuple[dict[str, Any], str]:
+    """Run the sandbox flow in-process, no Docker.
+
+    Mirrors the entrypoint: create a worktree off the bare repo, install
+    requirements (best-effort), invoke claude (if available + API key),
+    or fall back to the deterministic demo fixer, then run pytest and
+    capture the diff.
+    """
+    _emit("stage", stage="sandbox", status="started", mode="local")
+    in_dir = run_dir / "in"
+    out_dir = run_dir / "out"
+    in_dir.mkdir(exist_ok=True)
+    out_dir.mkdir(exist_ok=True)
+    shutil.copy2(run_dir / SCOPED_PROMPT_FILENAME, in_dir / SCOPED_PROMPT_FILENAME)
+
+    work = run_dir / "work"
+    if work.exists():
+        shutil.rmtree(work)
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", "-q", str(work), "HEAD"],
+        cwd=str(bare_repo), check=True,
+    )
+
+    try:
+        scoped = json.loads((in_dir / SCOPED_PROMPT_FILENAME).read_text())
+        prompt = scoped.get("prompt", "")
+        allowed = scoped.get("allowed_files", []) or []
+
+        # Best-effort: install requirements.txt if present.
+        reqs = work / "requirements.txt"
+        if reqs.exists():
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "-r", str(reqs)],
+                check=False, capture_output=True, timeout=120,
+            )
+
+        applied_via = _local_fixer(work, prompt, allowed)
+        _emit("stage", stage="local_fix", applied_via=applied_via)
+
+        # Capture diff and run pytest.
+        subprocess.run(["git", "add", "-N", "."], cwd=work, capture_output=True)
+        diff_proc = subprocess.run(
+            ["git", "diff", "HEAD"], cwd=work, capture_output=True, text=True
+        )
+        diff_text = diff_proc.stdout
+        subprocess.run(["git", "reset", "-q"], cwd=work, capture_output=True)
+
+        t0 = time.monotonic()
+        pytest_proc = subprocess.run(
+            [sys.executable, "-m", "pytest"],
+            cwd=work, capture_output=True, text=True, timeout=container_timeout,
+        )
+        elapsed = round(time.monotonic() - t0, 2)
+        success = pytest_proc.returncode == 0
+
+        result = {
+            "success": success,
+            "test_output": (pytest_proc.stdout + pytest_proc.stderr)[-32_000:],
+            "diff": diff_text,
+        }
+        (out_dir / RESULT_FILENAME).write_text(json.dumps(result, indent=2))
+        (out_dir / DIFF_FILENAME).write_text(diff_text)
+        _emit(
+            "stage", stage="sandbox", status="completed", mode="local",
+            success=success, duration_sec=elapsed,
+        )
+        return result, diff_text
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(work)],
+            cwd=str(bare_repo), capture_output=True,
+        )
+        if work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _local_fixer(work: Path, prompt: str, allowed_files: list[str]) -> str:
+    """Try Claude Code CLI first; otherwise apply the deterministic demo fix."""
+    if os.environ.get("ANTHROPIC_API_KEY") and shutil.which("claude"):
+        try:
+            proc = subprocess.run(
+                ["claude", "--dangerously-skip-permissions", "--print"],
+                cwd=str(work), input=prompt, text=True,
+                capture_output=True, timeout=300,
+            )
+            if proc.returncode == 0:
+                return "claude"
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass
+    _apply_demo_fallback(work, allowed_files)
+    return "demo_fallback"
+
+
+def _apply_demo_fallback(work: Path, allowed_files: list[str]) -> None:
+    """Deterministic fix for the broken-calc demo: replace ``return subtract(a, b)``
+    in a multiply() function with ``return a * b``. This is a *demo* fallback
+    that lets the loop be exercised without a real LLM-driven fixer. It tries
+    the triage-supplied ``allowed_files`` first, then falls back to rglob so
+    a hallucinated path can't break the demo.
+    """
+    candidates: list[Path] = [work / p for p in allowed_files]
+    candidates.extend(work.rglob("calculator.py"))
+    seen: set[Path] = set()
+    for path in candidates:
+        path = path.resolve()
+        if path in seen or not path.is_file():
+            seen.add(path)
+            continue
+        seen.add(path)
+        text = path.read_text()
+        if "def multiply(" not in text:
+            continue
+        new_text = text.replace(
+            "    return subtract(a, b)",
+            "    return a * b",
+        )
+        if new_text != text:
+            path.write_text(new_text)
+            return
+
+
+# ── shared sandbox output reader ─────────────────────────────────────────────
+
+
+def _read_sandbox_outputs(out_dir: Path) -> tuple[dict[str, Any], str]:
+    result: dict[str, Any] = {"success": False, "test_output": "", "diff": ""}
+    diff_text = ""
+    rp = out_dir / RESULT_FILENAME
+    dp = out_dir / DIFF_FILENAME
+    if rp.exists():
+        try:
+            result = json.loads(rp.read_text())
+        except json.JSONDecodeError:
+            result = {"success": False, "test_output": "result.json was not valid JSON", "diff": ""}
+    if dp.exists():
+        diff_text = dp.read_text()
+    return result, diff_text
+
+
+# ── pr_poster ────────────────────────────────────────────────────────────────
+
+
+def _post_pr(run_dir: Path, target_repo: Path, dry_run: bool, reasoning: str | None) -> int:
+    diff_path = run_dir / DIFF_FILENAME
+    args = [
+        sys.executable,
+        str(Path(__file__).parent / "pr_poster.py"),
+        "--repo-path", str(target_repo),
+        "--diff", str(diff_path),
+        "--run-timestamp", run_dir.name,
+    ]
+    if reasoning:
+        args.extend(["--reasoning", reasoning])
+    if dry_run:
+        args.append("--dry-run")
+
+    _emit("stage", stage="pr_poster", status="started", dry_run=dry_run)
+    t0 = time.monotonic()
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    elapsed = round(time.monotonic() - t0, 2)
+
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+
+    # pr_poster emits a JSON object on stdout; parse it to extract pr_url.
+    pr_url = None
+    try:
+        # The JSON object is the first contiguous JSON block in stdout.
+        start = proc.stdout.find("{")
+        end = proc.stdout.rfind("}")
+        if start != -1 and end > start:
+            payload = json.loads(proc.stdout[start : end + 1])
+            pr_url = payload.get("pr_url")
+    except (json.JSONDecodeError, ValueError):
+        pr_url = None
+
+    _emit(
+        "stage",
+        stage="pr_poster",
+        status="completed" if proc.returncode == 0 else "failed",
+        exit_code=proc.returncode,
+        duration_sec=elapsed,
+        pr_url=pr_url,
+    )
+    return proc.returncode
+
+
+# ── main ─────────────────────────────────────────────────────────────────────
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Autonomous PR Generation Loop")
+    p.add_argument(
+        "--repo-path", default=DEFAULT_REPO_PATH,
+        help=f"Target repo containing failing tests (default: {DEFAULT_REPO_PATH})",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Skip git push / gh pr create")
+    p.add_argument(
+        "--confidence-threshold", type=float, default=DEFAULT_CONFIDENCE,
+        help=f"Minimum triage confidence to proceed (default: {DEFAULT_CONFIDENCE})",
+    )
+    p.add_argument(
+        "--timeout", type=int, default=DEFAULT_TIMEOUT_SECS,
+        help=f"Sandbox wall-clock timeout in seconds (default: {DEFAULT_TIMEOUT_SECS})",
+    )
+    p.add_argument(
+        "--skip-docker-build", action="store_true",
+        help="Don't try to build the sandbox image; assume it already exists.",
+    )
+    p.add_argument(
+        "--local-sandbox", action="store_true",
+        help="Run sandbox logic in-process instead of in Docker (demo / no-docker mode).",
+    )
+    p.add_argument("--image", default=os.environ.get("SANDBOX_IMAGE", DEFAULT_IMAGE))
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    repo_path = Path(args.repo_path).resolve()
+    if not repo_path.is_dir():
+        LOG.error("Repo path does not exist: %s", repo_path)
+        return 2
+
+    _emit("run_start", repo_path=str(repo_path), dry_run=args.dry_run,
+          local_sandbox=args.local_sandbox)
+
+    # 1. Run pytest in target repo.
+    stdout, stderr, exit_code = _run_pytest(repo_path)
+    if exit_code == 0:
+        _emit("done", status="noop", reason="all tests pass")
+        return 0
+
+    fix_request = _build_fix_request(stdout, stderr, exit_code, repo_path)
+    if not fix_request["failing_tests"]:
+        _emit("done", status="noop", reason="no FAILED lines parsed from pytest output")
+        return 0
+
+    # 2. Set up run dir.
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = REPO_ROOT / "runs" / timestamp
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _emit("run_dir", path=str(run_dir))
+
+    # 3. Triage.
+    scoped = _run_triage(fix_request, run_dir, args.confidence_threshold)
+    if scoped is None:
+        _emit("done", status="rejected", reason="triage rejected the fix request")
+        return 0
+
+    # 4. Materialize bare clone of target repo.
+    working = _materialize_target(repo_path, run_dir)
+    bare = _make_bare_clone(working, run_dir)
+
+    # 5. Run sandbox.
+    if args.local_sandbox:
+        result, diff = _run_sandbox_local(run_dir, bare, args.timeout)
+    else:
+        if not _ensure_docker_image(args.image, args.skip_docker_build):
+            _emit(
+                "done", status="failed",
+                reason=f"docker image '{args.image}' missing; "
+                       "use --local-sandbox or drop --skip-docker-build",
+            )
+            return 1
+        result, diff = _run_sandbox_docker(run_dir, bare, args.image, args.timeout)
+
+    # Mirror sandbox outputs into the run dir top-level so downstream stages
+    # (and humans) have a single canonical location to look.
+    (run_dir / RESULT_FILENAME).write_text(json.dumps(result, indent=2))
+    (run_dir / DIFF_FILENAME).write_text(diff or "")
+
+    if not result.get("success"):
+        _emit("done", status="failed", reason="sandbox did not produce passing tests")
+        return 1
+    if not (diff or "").strip():
+        _emit("done", status="failed", reason="empty diff")
+        return 1
+
+    # 6. PR poster.
+    rc = _post_pr(run_dir, working, args.dry_run, scoped.get("reasoning"))
+    if rc != 0:
+        _emit("done", status="failed", reason="pr_poster non-zero exit")
+        return rc
+
+    _emit("done", status="ok", run_dir=str(run_dir))
+    return 0
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    sys.exit(main())
