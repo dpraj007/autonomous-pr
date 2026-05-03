@@ -47,6 +47,13 @@ DEFAULT_TIMEOUT_SECS = 300
 DEFAULT_CONFIDENCE = 0.5
 DEFAULT_REPO_PATH = "broken-calc"
 
+# Wall-clock cap on every git invocation in target prep. Cheap local ops
+# (init, config, commit) finish in milliseconds; clone of a typical demo
+# repo finishes in seconds. 60s is generous enough for slow filesystems
+# and short enough to surface a hung subprocess instead of stalling
+# the whole pipeline.
+GIT_TIMEOUT_SECS = 60
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -111,10 +118,22 @@ def _is_own_git_repo(path: Path) -> bool:
 
 
 def _git_capture(args: list[str], cwd: Path) -> str | None:
-    """Run a git command and return stripped stdout, or None on failure."""
-    proc = subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True
-    )
+    """Run a git command and return stripped stdout, or None on failure.
+
+    A timeout is applied to defend against hung git processes (e.g. a
+    repo with a stale ``index.lock`` or a filesystem stuck on I/O).
+    """
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired:
+        LOG.warning("git %s timed out in %s", " ".join(args), cwd)
+        return None
     if proc.returncode != 0:
         return None
     out = proc.stdout.strip()
@@ -165,7 +184,7 @@ def _materialize_target(repo_path: Path, run_dir: Path) -> tuple[Path, str | Non
     if _is_own_git_repo(repo_path):
         origin_url = _get_remote_url(repo_path, "origin")
         base_branch = _get_current_branch(repo_path)
-        subprocess.run(
+        _git_run(
             ["git", "clone", "--quiet", str(repo_path), str(source)],
             check=True,
         )
@@ -173,21 +192,21 @@ def _materialize_target(repo_path: Path, run_dir: Path) -> tuple[Path, str | Non
         # local user repo) so pr_poster pushes to the real GitHub remote
         # — or to nothing, in which case it prints a local summary.
         if origin_url:
-            subprocess.run(
+            _git_run(
                 ["git", "-C", str(source), "remote", "set-url", "origin", origin_url],
                 check=True,
             )
         else:
-            subprocess.run(
+            _git_run(
                 ["git", "-C", str(source), "remote", "remove", "origin"],
                 capture_output=True,
             )
         # Local commit identity for any sandbox-side commits; never used for push.
-        subprocess.run(
+        _git_run(
             ["git", "-C", str(source), "config", "user.email", "autopr@local"],
             check=True,
         )
-        subprocess.run(
+        _git_run(
             ["git", "-C", str(source), "config", "user.name", "Autonomous PR"],
             check=True,
         )
@@ -209,11 +228,11 @@ def _materialize_target(repo_path: Path, run_dir: Path) -> tuple[Path, str | Non
             "__pycache__", ".pytest_cache", "*.pyc", ".venv", "venv", "runs", ".git"
         ),
     )
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=source, check=True)
-    subprocess.run(["git", "config", "user.email", "autopr@local"], cwd=source, check=True)
-    subprocess.run(["git", "config", "user.name", "Autonomous PR"], cwd=source, check=True)
-    subprocess.run(["git", "add", "-A"], cwd=source, check=True)
-    subprocess.run(
+    _git_run(["git", "init", "-q", "-b", "main"], cwd=source, check=True)
+    _git_run(["git", "config", "user.email", "autopr@local"], cwd=source, check=True)
+    _git_run(["git", "config", "user.name", "Autonomous PR"], cwd=source, check=True)
+    _git_run(["git", "add", "-A"], cwd=source, check=True)
+    _git_run(
         ["git", "commit", "-q", "-m", "initial: snapshot of target repo"],
         cwd=source,
         check=True,
@@ -223,11 +242,38 @@ def _materialize_target(repo_path: Path, run_dir: Path) -> tuple[Path, str | Non
     return source, "main"
 
 
+def _git_run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    check: bool = False,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    """``subprocess.run`` wrapper that always applies ``GIT_TIMEOUT_SECS``.
+
+    A hung git process (broken hooks, stale lock, hostile remote) used
+    to be able to wedge the whole pipeline indefinitely; the timeout
+    surfaces it as a clean failure instead.
+    """
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            check=check,
+            capture_output=capture_output,
+            timeout=GIT_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"git timed out after {GIT_TIMEOUT_SECS}s: {' '.join(cmd)}"
+        ) from exc
+
+
 def _make_bare_clone(working: Path, run_dir: Path) -> Path:
     bare = run_dir / "repo.git"
     if bare.exists():
         shutil.rmtree(bare)
-    subprocess.run(
+    _git_run(
         ["git", "clone", "--bare", "--quiet", str(working), str(bare)],
         check=True,
     )
