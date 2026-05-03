@@ -386,6 +386,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--reasoning", default=None, help="Optional triage reasoning")
     parser.add_argument("--base-branch", default=None, help="Base branch for the PR")
     parser.add_argument("--dry-run", action="store_true", help="Skip push and gh pr create")
+    parser.add_argument(
+        "--result-file",
+        default=None,
+        help="Optional path to write the structured PostResult JSON to "
+             "(canonical machine-readable output; the orchestrator reads this).",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     return parser.parse_args(argv)
 
@@ -409,15 +415,53 @@ def main(argv: list[str] | None = None) -> int:
         )
     except PRPosterError as exc:
         LOGGER.error("pr_poster failed: %s", exc)
+        if args.result_file:
+            _write_result_file(Path(args.result_file), error=str(exc))
         return 1
 
-    # Emit a single machine-parseable JSON object on stdout. The orchestrator
-    # reads this directly; any human-readable summary went to stderr above.
+    # File output is the canonical machine-readable channel; the orchestrator
+    # reads it directly. The same JSON also goes to stdout for ad-hoc CLI use
+    # and back-compat with anything that scraped the previous behavior.
+    if args.result_file:
+        _write_result_file(Path(args.result_file), result=result)
     print(result.to_json())
     if result.pr_url:
         # Also print the URL on its own line so plain log scrapers see it.
         print(result.pr_url)
     return 0
+
+
+def _write_result_file(
+    path: Path,
+    *,
+    result: PostResult | None = None,
+    error: str | None = None,
+) -> None:
+    """Write a stable JSON envelope to ``path``. Best-effort; never raises."""
+    payload: dict[str, object]
+    if result is not None:
+        payload = {
+            "ok": True,
+            "branch": result.branch,
+            "commit_sha": result.commit_sha,
+            "pr_url": result.pr_url,
+            "pushed": result.pushed,
+            "error": None,
+        }
+    else:
+        payload = {
+            "ok": False,
+            "branch": None,
+            "commit_sha": None,
+            "pr_url": None,
+            "pushed": False,
+            "error": error,
+        }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except OSError as exc:
+        LOGGER.warning("could not write result file %s: %s", path, exc)
 
 
 if __name__ == "__main__":  # pragma: no cover

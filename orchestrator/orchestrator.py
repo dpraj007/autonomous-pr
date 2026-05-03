@@ -41,6 +41,7 @@ FIX_REQUEST_FILENAME = "fix_request.json"
 SCOPED_PROMPT_FILENAME = "scoped_prompt.json"
 RESULT_FILENAME = "result.json"
 DIFF_FILENAME = "diff.patch"
+PR_RESULT_FILENAME = "pr_result.json"
 
 DEFAULT_IMAGE = "claude-code-fix:latest"
 DEFAULT_TIMEOUT_SECS = 300
@@ -543,12 +544,14 @@ def _post_pr(
     base_branch: str | None,
 ) -> int:
     diff_path = run_dir / DIFF_FILENAME
+    pr_result_path = run_dir / PR_RESULT_FILENAME
     args = [
         sys.executable,
         str(Path(__file__).parent / "pr_poster.py"),
         "--repo-path", str(target_repo),
         "--diff", str(diff_path),
         "--run-timestamp", run_dir.name,
+        "--result-file", str(pr_result_path),
     ]
     if reasoning:
         args.extend(["--reasoning", reasoning])
@@ -567,17 +570,11 @@ def _post_pr(
     if proc.stderr:
         sys.stderr.write(proc.stderr)
 
-    # pr_poster emits a JSON object on stdout; parse it to extract pr_url.
-    pr_url = None
-    try:
-        # The JSON object is the first contiguous JSON block in stdout.
-        start = proc.stdout.find("{")
-        end = proc.stdout.rfind("}")
-        if start != -1 and end > start:
-            payload = json.loads(proc.stdout[start : end + 1])
-            pr_url = payload.get("pr_url")
-    except (json.JSONDecodeError, ValueError):
-        pr_url = None
+    # Canonical channel is the result file pr_poster writes; fall back to a
+    # stdout scan only if the file is unreadable (older pr_poster, race, etc.)
+    pr_url = _read_pr_result(pr_result_path)
+    if pr_url is _UNSET:
+        pr_url = _scan_pr_url_from_stdout(proc.stdout)
 
     _emit(
         "stage",
@@ -588,6 +585,38 @@ def _post_pr(
         pr_url=pr_url,
     )
     return proc.returncode
+
+
+# Sentinel used by _read_pr_result to distinguish "no pr_url yet" from
+# "result file unreadable, fall back to stdout scan".
+_UNSET: Any = object()
+
+
+def _read_pr_result(path: Path) -> Any:
+    """Return the pr_url from ``path`` (None if the run didn't produce one),
+    or ``_UNSET`` when the file is missing or unparseable so the caller can
+    fall back to the legacy stdout-scan behavior.
+    """
+    if not path.is_file():
+        return _UNSET
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return _UNSET
+    return payload.get("pr_url")
+
+
+def _scan_pr_url_from_stdout(stdout: str) -> str | None:
+    """Best-effort fallback: pull pr_url out of pr_poster's stdout JSON."""
+    start = stdout.find("{")
+    end = stdout.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        payload = json.loads(stdout[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return payload.get("pr_url")
 
 
 # ── main ─────────────────────────────────────────────────────────────────────
