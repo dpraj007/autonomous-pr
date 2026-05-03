@@ -18,6 +18,17 @@ fi
 
 cd "${SCRIPT_DIR}"
 
+# Stage shared modules into the build context so Dockerfile COPY can reach
+# them. Cleanup runs even if the build fails.
+SHARED_SRC="${SCRIPT_DIR}/../orchestrator/demo_fixer.py"
+SHARED_DST="${SCRIPT_DIR}/demo_fixer.py"
+if [[ ! -f "${SHARED_SRC}" ]]; then
+    echo "[build] ERROR: shared module missing: ${SHARED_SRC}" >&2
+    exit 1
+fi
+cp "${SHARED_SRC}" "${SHARED_DST}"
+trap 'rm -f "${SHARED_DST}"' EXIT
+
 build_args=(build -t "${IMAGE_NAME}:${IMAGE_TAG}")
 if [[ "${NO_CACHE:-0}" == "1" ]]; then
     build_args+=(--no-cache)

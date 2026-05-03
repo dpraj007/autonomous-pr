@@ -47,7 +47,11 @@ VOLUME ["/repo", "/in", "/out"]
 WORKDIR /work
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+# Shared deterministic demo fixer — single source of truth used by both the
+# orchestrator's --local-sandbox path and this image's entrypoint. The file
+# is staged into the build context by sandbox/build.sh.
+COPY demo_fixer.py /usr/local/bin/demo_fixer.py
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/demo_fixer.py
 
 # tini reaps zombies and forwards signals so timeouts/cancellations propagate
 # cleanly to claude and pytest child processes.

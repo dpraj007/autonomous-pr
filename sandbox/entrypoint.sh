@@ -186,38 +186,15 @@ fi
 # --- demo fallback fixer ---------------------------------------------------
 # When no API key is configured (DEMO_FALLBACK=1 path), apply a deterministic
 # patch using the metadata in scoped_prompt.json. Lets the loop be exercised
-# without an LLM. Scoped to the obvious calculator pattern for Phase 1.
+# without an LLM.
+#
+# Implementation lives in orchestrator/demo_fixer.py and is staged into
+# /usr/local/bin/demo_fixer.py at image build time so both the orchestrator
+# (--local-sandbox) and this entrypoint share one path-traversal-safe
+# implementation.
 apply_demo_fallback() {
-    python3 - "${IN_FILE}" "${WORK_DIR}" <<'PY' >> "${CLAUDE_LOG}" 2>&1
-import json
-import os
-import sys
-from pathlib import Path
-
-scoped_path, work = sys.argv[1], sys.argv[2]
-data = json.loads(Path(scoped_path).read_text())
-allowed = data.get("allowed_files") or []
-work = Path(work)
-candidates = [work / p for p in allowed] if allowed else list(work.rglob("calculator.py"))
-
-print(f"[demo_fallback] candidates={[str(p) for p in candidates]}")
-patched = False
-for path in candidates:
-    if not path.is_file():
-        continue
-    text = path.read_text()
-    if "def multiply(" not in text:
-        continue
-    new = text.replace("    return subtract(a, b)", "    return a * b")
-    if new != text:
-        path.write_text(new)
-        print(f"[demo_fallback] patched {path}")
-        patched = True
-        break
-
-if not patched:
-    print("[demo_fallback] no known pattern matched; no edits applied")
-PY
+    python3 /usr/local/bin/demo_fixer.py "${IN_FILE}" "${WORK_DIR}" \
+        >> "${CLAUDE_LOG}" 2>&1
 }
 
 # --- run Claude Code -------------------------------------------------------

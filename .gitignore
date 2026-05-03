@@ -27,3 +27,7 @@ runs/*
 *.egg-info/
 dist/
 build/
+
+# Staged into sandbox/ by sandbox/build.sh; canonical source lives in
+# orchestrator/demo_fixer.py.
+sandbox/demo_fixer.py

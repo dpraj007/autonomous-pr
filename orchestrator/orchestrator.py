@@ -30,6 +30,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Local import keeps the demo fix logic in one place (also used by
+# sandbox/entrypoint.sh inside the Docker image).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from demo_fixer import apply_demo_fix  # noqa: E402
+
 LOG = logging.getLogger("orchestrator")
 
 FIX_REQUEST_FILENAME = "fix_request.json"
@@ -459,57 +464,8 @@ def _local_fixer(work: Path, prompt: str, allowed_files: list[str]) -> str:
                 return "claude"
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
-    _apply_demo_fallback(work, allowed_files)
+    apply_demo_fix(work, allowed_files)
     return "demo_fallback"
-
-
-def _apply_demo_fallback(work: Path, allowed_files: list[str]) -> None:
-    """Deterministic fix for the broken-calc demo: replace ``return subtract(a, b)``
-    in a multiply() function with ``return a * b``. This is a *demo* fallback
-    that lets the loop be exercised without a real LLM-driven fixer. It tries
-    the triage-supplied ``allowed_files`` first, then falls back to rglob so
-    a hallucinated path can't break the demo.
-
-    Triage output is untrusted (it can come from an LLM), so every candidate
-    path is constrained to the resolved worktree. Absolute paths, ``..``
-    traversal, and symlinks that escape the worktree are silently dropped.
-    """
-    work_root = work.resolve()
-    candidates: list[Path] = [work / p for p in allowed_files]
-    candidates.extend(work.rglob("calculator.py"))
-    seen: set[Path] = set()
-    for path in candidates:
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if not _is_within(resolved, work_root):
-            LOG.warning("dropping out-of-tree candidate: %s", resolved)
-            continue
-        if not resolved.is_file():
-            continue
-        text = resolved.read_text()
-        if "def multiply(" not in text:
-            continue
-        new_text = text.replace(
-            "    return subtract(a, b)",
-            "    return a * b",
-        )
-        if new_text != text:
-            resolved.write_text(new_text)
-            return
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    """True if ``path`` equals ``root`` or is strictly inside it."""
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 # ── shared sandbox output reader ─────────────────────────────────────────────
