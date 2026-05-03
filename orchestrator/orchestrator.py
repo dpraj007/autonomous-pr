@@ -105,20 +105,93 @@ def _is_own_git_repo(path: Path) -> bool:
     return (path / ".git").exists()
 
 
+def _git_capture(args: list[str], cwd: Path) -> str | None:
+    """Run a git command and return stripped stdout, or None on failure."""
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    return out or None
+
+
+def _get_remote_url(repo: Path, remote: str = "origin") -> str | None:
+    return _git_capture(["remote", "get-url", remote], repo)
+
+
+def _get_current_branch(repo: Path) -> str | None:
+    """Return current branch name, or None when in detached-HEAD state."""
+    branch = _git_capture(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    if branch in (None, "HEAD"):
+        return None
+    return branch
+
+
 def _materialize_target(repo_path: Path, run_dir: Path) -> Path:
-    """Return a path to a writable, self-contained git working copy of the target.
+    """Return an isolated, writable git working copy of the target.
 
-    If the user-supplied ``repo_path`` is already its own git repo, we return
-    it untouched. Otherwise we copy its files into ``run_dir/source`` and
-    initialize a one-commit git history there so the sandbox flow stays
-    identical for both cases.
+    Two paths:
+
+    * **Git repo input** — ``repo_path`` already contains a ``.git/``. We
+      ``git clone`` it into ``run_dir/source`` so the user's repo is never
+      touched, then rewrite the clone's ``origin`` URL to the user's
+      original origin (if any). That preserves enough remote metadata for
+      ``pr_poster`` to ``git push`` and ``gh pr create`` against the real
+      GitHub remote, while keeping all branch/ref churn inside ``run_dir``.
+      If the source has no ``origin`` we drop the clone-of-local origin
+      so pr_poster cleanly falls back to a local summary.
+    * **Plain directory input** — copy the files into ``run_dir/source``
+      and initialize a one-commit git history (the broken-calc demo path).
+      No origin remote is configured, so pr_poster prints a local summary.
+
+    In both cases the working copy lives under ``runs/<ts>/source`` and
+    the user's source tree is never mutated.
     """
-    if _is_own_git_repo(repo_path):
-        return repo_path
-
     source = run_dir / "source"
     if source.exists():
         shutil.rmtree(source)
+
+    if _is_own_git_repo(repo_path):
+        origin_url = _get_remote_url(repo_path, "origin")
+        base_branch = _get_current_branch(repo_path)
+        subprocess.run(
+            ["git", "clone", "--quiet", str(repo_path), str(source)],
+            check=True,
+        )
+        # Reset the cloned origin (which currently points back at the
+        # local user repo) so pr_poster pushes to the real GitHub remote
+        # — or to nothing, in which case it prints a local summary.
+        if origin_url:
+            subprocess.run(
+                ["git", "-C", str(source), "remote", "set-url", "origin", origin_url],
+                check=True,
+            )
+        else:
+            subprocess.run(
+                ["git", "-C", str(source), "remote", "remove", "origin"],
+                capture_output=True,
+            )
+        # Local commit identity for any sandbox-side commits; never used for push.
+        subprocess.run(
+            ["git", "-C", str(source), "config", "user.email", "autopr@local"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(source), "config", "user.name", "Autonomous PR"],
+            check=True,
+        )
+        _emit(
+            "stage",
+            stage="target_clone",
+            status="completed",
+            source=str(source),
+            origin=origin_url,
+            base_branch=base_branch,
+        )
+        return source
+
+    # Plain directory input — snapshot + fresh git init.
     shutil.copytree(
         repo_path,
         source,

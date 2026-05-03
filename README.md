@@ -117,6 +117,10 @@ CLI flags (forwarded by `run.sh` to the orchestrator):
 
 * `pr_poster` works inside a `tempfile.mkdtemp()` git worktree and removes
   it on exit, so the user's working tree is never dirtied.
+* When `--repo-path` is itself a git repo, the orchestrator `git clone`s it
+  into `runs/<ts>/source/` and rewires the clone's `origin` to the
+  *original* GitHub remote URL. All branch / commit / push activity happens
+  inside that isolated copy — the user's `.git/` is never modified.
 * The sandbox container is invoked with bind-mounted `/repo` (the bare
   clone, isolated to the run dir), `/in:ro`, `/out`. The user's source repo
   is never mounted directly.
@@ -124,6 +128,21 @@ CLI flags (forwarded by `run.sh` to the orchestrator):
   flow short-circuits to a local summary.
 * Without an API key, no outbound LLM call happens; the loop runs entirely
   on the deterministic fallback.
+
+## Targeting a real GitHub repo
+
+When `--repo-path` points at an existing git repo:
+
+* Pre-commit state only — `git clone` reflects what's been committed; any
+  uncommitted edits in the source tree are intentionally ignored.
+* `origin` URL is preserved so `git push` + `gh pr create` reach the real
+  remote. If the source has no `origin`, the clone is left remote-less and
+  `pr_poster` prints a local summary instead of pushing.
+* The PR's base branch defaults to the GitHub repo's default branch
+  (gh auto-detects). The current branch detected from the source repo is
+  emitted as `base_branch` in the `target_clone` JSONL event for audit;
+  pass `--base-branch` directly to `pr_poster` if you need to override.
+* The user's working tree and `.git/` are never touched.
 
 ## Caveats / limitations
 

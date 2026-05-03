@@ -71,15 +71,26 @@ The orchestrator rejects the run if `confidence` is below
 ### 3. bare-clone provisioning
 
 The sandbox needs a writable bare repo so it can `git worktree add` from
-inside the container. The orchestrator:
+inside the container. The orchestrator always materializes a working copy
+into `runs/<ts>/source/` first — the user's source tree is never mutated:
 
-1. If `--repo-path` is its own git repo, uses it directly.
+1. If `--repo-path` is its own git repo, the orchestrator
+   `git clone`s it into `runs/<ts>/source/`, then rewrites the clone's
+   `origin` URL to the user's *original* `origin` (read from the source
+   repo). When the source has no `origin`, the clone's local origin is
+   removed so `pr_poster` cleanly falls back to a local summary. The
+   detected base branch is emitted on the `target_clone` event for audit.
 2. Otherwise (the demo case for `broken-calc/`, which lives inside this
-   monorepo), copies its files into `runs/<ts>/source/`, runs `git init`
-   + initial commit there.
+   monorepo), it copies the files into `runs/<ts>/source/`, then runs
+   `git init` + initial commit there.
 3. Runs `git clone --bare runs/<ts>/source runs/<ts>/repo.git`.
 
 The bare clone is what gets bind-mounted as `/repo` in the container.
+
+This two-step (clone, then bare-clone-of-clone) keeps the user's `.git/`
+read-only from the orchestrator's perspective: every branch ref, worktree,
+or commit `pr_poster` later creates lives inside `runs/<ts>/source/.git/`,
+not the user's repo.
 
 ### 4. sandbox
 
