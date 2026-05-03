@@ -128,8 +128,8 @@ def _get_current_branch(repo: Path) -> str | None:
     return branch
 
 
-def _materialize_target(repo_path: Path, run_dir: Path) -> Path:
-    """Return an isolated, writable git working copy of the target.
+def _materialize_target(repo_path: Path, run_dir: Path) -> tuple[Path, str | None]:
+    """Return ``(source, base_branch)`` — an isolated working copy + its base.
 
     Two paths:
 
@@ -147,6 +147,11 @@ def _materialize_target(repo_path: Path, run_dir: Path) -> Path:
 
     In both cases the working copy lives under ``runs/<ts>/source`` and
     the user's source tree is never mutated.
+
+    ``base_branch`` is the branch the user is currently on in the source
+    repo (e.g. ``main``); ``None`` if the source is detached or not a
+    git repo. It is forwarded to ``pr_poster`` so ``gh pr create`` opens
+    the PR against the right base instead of the GitHub default.
     """
     source = run_dir / "source"
     if source.exists():
@@ -189,7 +194,7 @@ def _materialize_target(repo_path: Path, run_dir: Path) -> Path:
             origin=origin_url,
             base_branch=base_branch,
         )
-        return source
+        return source, base_branch
 
     # Plain directory input — snapshot + fresh git init.
     shutil.copytree(
@@ -209,7 +214,8 @@ def _materialize_target(repo_path: Path, run_dir: Path) -> Path:
         check=True,
     )
     _emit("stage", stage="target_init", status="completed", source=str(source))
-    return source
+    # Plain-dir path is initialized with --initial-branch=main above.
+    return source, "main"
 
 
 def _make_bare_clone(working: Path, run_dir: Path) -> Path:
@@ -527,7 +533,13 @@ def _read_sandbox_outputs(out_dir: Path) -> tuple[dict[str, Any], str]:
 # ── pr_poster ────────────────────────────────────────────────────────────────
 
 
-def _post_pr(run_dir: Path, target_repo: Path, dry_run: bool, reasoning: str | None) -> int:
+def _post_pr(
+    run_dir: Path,
+    target_repo: Path,
+    dry_run: bool,
+    reasoning: str | None,
+    base_branch: str | None,
+) -> int:
     diff_path = run_dir / DIFF_FILENAME
     args = [
         sys.executable,
@@ -538,6 +550,8 @@ def _post_pr(run_dir: Path, target_repo: Path, dry_run: bool, reasoning: str | N
     ]
     if reasoning:
         args.extend(["--reasoning", reasoning])
+    if base_branch:
+        args.extend(["--base-branch", base_branch])
     if dry_run:
         args.append("--dry-run")
 
@@ -638,7 +652,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # 4. Materialize bare clone of target repo.
-    working = _materialize_target(repo_path, run_dir)
+    working, base_branch = _materialize_target(repo_path, run_dir)
     bare = _make_bare_clone(working, run_dir)
 
     # 5. Run sandbox.
@@ -667,7 +681,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # 6. PR poster.
-    rc = _post_pr(run_dir, working, args.dry_run, scoped.get("reasoning"))
+    rc = _post_pr(
+        run_dir, working, args.dry_run, scoped.get("reasoning"), base_branch
+    )
     if rc != 0:
         _emit("done", status="failed", reason="pr_poster non-zero exit")
         return rc
